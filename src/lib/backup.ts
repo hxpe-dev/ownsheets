@@ -1,7 +1,8 @@
 import { strToU8, strFromU8, zipSync, unzipSync } from 'fflate'
 import { supabase } from './supabase'
-import { readPDFCache } from './pdfCache'
-import type { Sheet } from '../types'
+import { getSheets } from './queries'
+import { loadPDF } from './loadPdf'
+import { saveFile } from './saveFile'
 
 interface ManifestSheet {
   id: string
@@ -29,13 +30,14 @@ interface Manifest {
 }
 
 export async function exportBackup(onProgress: (done: number, total: number) => void): Promise<void> {
-  const [sheetsResult, setlistsResult] = await Promise.all([
-    supabase.from('sheets').select('*').order('title'),
+  const [sheets, setlistsResult] = await Promise.all([
+    getSheets(),
     supabase.from('setlists').select('id, name, setlist_items(position, sheet_id)').order('name'),
   ])
 
-  const sheets = (sheetsResult.data ?? []) as Sheet[]
-  const setlists = setlistsResult.data ?? []
+  // Fail loudly: a backup silently missing its setlists is worse than none.
+  if (setlistsResult.error) throw setlistsResult.error
+  const setlists = setlistsResult.data
   const total = sheets.length
   let done = 0
 
@@ -45,14 +47,9 @@ export async function exportBackup(onProgress: (done: number, total: number) => 
   for (const sheet of sheets) {
     const pdfFile = `pdfs/${sheet.id}.pdf`
 
-    let buffer = await readPDFCache(sheet.file_path)
-    if (!buffer) {
-      const { data } = await supabase.storage.from('sheets').createSignedUrl(sheet.file_path, 3600)
-      if (!data?.signedUrl) throw new Error(`Could not get download URL for "${sheet.title}"`)
-      const res = await fetch(data.signedUrl)
-      if (!res.ok) throw new Error(`Download failed for "${sheet.title}"`)
-      buffer = await res.arrayBuffer()
-    }
+    const { buffer } = await loadPDF(sheet.file_path, true).catch(err => {
+      throw new Error(`Could not download "${sheet.title}"`, { cause: err })
+    })
 
     files[pdfFile] = new Uint8Array(buffer)
     manifestSheets.push({
@@ -96,13 +93,10 @@ export async function exportBackup(onProgress: (done: number, total: number) => 
   // PDFs are already compressed internally, so store without re-compressing
   const zipped = zipSync(files, { level: 0 })
 
-  const blob = new Blob([zipped], { type: 'application/zip' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = `ownsheets-backup-${new Date().toISOString().slice(0, 10)}.zip`
-  a.click()
-  URL.revokeObjectURL(url)
+  saveFile(
+    new Blob([zipped], { type: 'application/zip' }),
+    `ownsheets-backup-${new Date().toISOString().slice(0, 10)}.zip`,
+  )
 }
 
 export async function importBackup(
@@ -118,6 +112,11 @@ export async function importBackup(
   const manifest = JSON.parse(strFromU8(manifestBytes)) as Manifest
   if (manifest.version !== 1) throw new Error(`Unsupported backup version: ${manifest.version}`)
 
+  // Check every PDF up front so a damaged backup fails before anything is imported.
+  for (const sheet of manifest.sheets) {
+    if (!unzipped[sheet.pdf_file]) throw new Error(`Backup is missing PDF: ${sheet.pdf_file}`)
+  }
+
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) throw new Error('Not authenticated')
 
@@ -128,8 +127,6 @@ export async function importBackup(
 
   for (const sheetMeta of manifest.sheets) {
     const pdfBytes = unzipped[sheetMeta.pdf_file]
-    if (!pdfBytes) throw new Error(`Backup is missing PDF: ${sheetMeta.pdf_file}`)
-
     const newId = crypto.randomUUID()
     const newPath = `${user.id}/${newId}.pdf`
 
@@ -151,7 +148,10 @@ export async function importBackup(
       tags: sheetMeta.tags,
       file_path: newPath,
     })
-    if (insertError) throw new Error(`DB insert failed for "${sheetMeta.title}": ${insertError.message}`)
+    if (insertError) {
+      await supabase.storage.from('sheets').remove([newPath]) // don't leave an orphaned file behind
+      throw new Error(`DB insert failed for "${sheetMeta.title}": ${insertError.message}`)
+    }
 
     idMap.set(sheetMeta.id, newId)
     done++

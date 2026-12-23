@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { supabase } from '../lib/supabase'
 import { getSheets } from '../lib/queries'
+import { errorMessage } from '../lib/errors'
+import { readLibraryCache, writeLibraryCache } from '../lib/libraryCache'
 import { useUser } from '../lib/UserContext'
 import type { Sheet } from '../types'
 import SheetCard, { SheetCardSkeleton } from '../components/SheetCard'
@@ -39,6 +41,7 @@ export default function LibraryRoute() {
   const [tab, setTab] = useState<Tab>('library')
   const [sheets, setSheets] = useState<Sheet[]>([])
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [search, setSearch] = useState('')
   const [activeTag, setActiveTag] = useState<string | null>(null)
   const [showUpload, setShowUpload] = useState(false)
@@ -48,13 +51,30 @@ export default function LibraryRoute() {
   const [viewing, setViewing] = useState<Sheet | null>(null)
   const [addingSheetId, setAddingSheetId] = useState<string | null>(null)
 
-  async function load() {
-    const { data } = await getSheets()
-    setSheets(data ?? [])
-    setLoading(false)
-  }
+  const load = useCallback(async () => {
+    try {
+      if (!navigator.onLine) throw new Error('You are offline.')
+      const data = await getSheets()
+      setSheets(data)
+      setLoadError(null)
+      writeLibraryCache(data)
+    } catch (err) {
+      const message = errorMessage(err, 'Could not load your library.')
+      const cached = readLibraryCache()
+      if (cached) setSheets(cached)
+      setLoadError(cached ? `${message} Showing the last known library.` : message)
+    } finally {
+      setLoading(false)
+    }
+  }, [])
 
-  useEffect(() => { load() }, [])
+  // Load on open, and again when the connection comes back
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- state is only set once the request settles
+    load()
+    window.addEventListener('online', load)
+    return () => window.removeEventListener('online', load)
+  }, [load])
 
   // Global drag-and-drop, owner only
   useEffect(() => {
@@ -92,17 +112,20 @@ export default function LibraryRoute() {
     return [...set].sort()
   }, [sheets])
 
+  // Ignore the filter once its tag is gone, there would be no button left to clear it
+  const tagFilter = activeTag !== null && allTags.includes(activeTag) ? activeTag : null
+
   const filtered = useMemo(() => {
-    const q = search.toLowerCase()
+    const q = search.trim().toLowerCase()
     return sheets.filter(s => {
       const matchSearch = !q ||
         s.title.toLowerCase().includes(q) ||
         (s.composer ?? '').toLowerCase().includes(q) ||
         s.tags.some(t => t.includes(q))
-      const matchTag = !activeTag || s.tags.includes(activeTag)
+      const matchTag = !tagFilter || s.tags.includes(tagFilter)
       return matchSearch && matchTag
     })
-  }, [sheets, search, activeTag])
+  }, [sheets, search, tagFilter])
 
   const tabs: Tab[] = isOwner ? ['library', 'setlists', 'settings'] : ['library', 'setlists']
 
@@ -173,9 +196,10 @@ export default function LibraryRoute() {
         {tab === 'setlists' ? (
           <SetlistsRoute onViewSheet={setViewing} />
         ) : tab === 'settings' ? (
-          <SettingsRoute />
+          <SettingsRoute onImported={load} />
         ) : (
           <main className="max-w-6xl mx-auto px-4 sm:px-6 py-6 sm:py-8">
+            {loadError && <p className="text-amber-500 text-xs mb-6">{loadError}</p>}
             {loading ? (
               <div className="flex gap-2 mb-6 sm:mb-8 animate-pulse">
                 {[52, 68, 44, 76, 56].map((w, i) => (
@@ -185,8 +209,8 @@ export default function LibraryRoute() {
             ) : allTags.length > 0 && (
               <div className="flex flex-wrap gap-2 mb-6 sm:mb-8">
                 {allTags.map(tag => (
-                  <button key={tag} onClick={() => setActiveTag(activeTag === tag ? null : tag)}
-                    className={`text-xs px-3 py-1 rounded-full border transition-all duration-200 cursor-pointer ${activeTag === tag
+                  <button key={tag} onClick={() => setActiveTag(tagFilter === tag ? null : tag)}
+                    className={`text-xs px-3 py-1 rounded-full border transition-all duration-200 cursor-pointer ${tagFilter === tag
                         ? 'border-indigo-500/60 bg-indigo-500/10 text-indigo-300'
                         : 'border-zinc-800 text-zinc-500 hover:border-zinc-700 hover:text-zinc-300'
                       }`}>
@@ -202,7 +226,7 @@ export default function LibraryRoute() {
               </div>
             ) : filtered.length === 0 ? (
               <div className="flex flex-col items-center justify-center py-32 gap-3">
-                {sheets.length === 0 ? (
+                {sheets.length === 0 ? !loadError && (
                   <>
                     <p className="text-zinc-600 text-sm">No sheets yet</p>
                     {isOwner && (
@@ -212,7 +236,7 @@ export default function LibraryRoute() {
                     )}
                   </>
                 ) : (
-                  <p className="text-zinc-600 text-sm">No results for "{search || activeTag}"</p>
+                  <p className="text-zinc-600 text-sm">No results for "{search.trim() || tagFilter}"</p>
                 )}
               </div>
             ) : (
@@ -277,7 +301,7 @@ export default function LibraryRoute() {
         </>
       )}
 
-      {viewing && <PDFViewer sheet={viewing} onClose={() => setViewing(null)} />}
+      {viewing && <PDFViewer key={viewing.id} sheet={viewing} onClose={() => setViewing(null)} />}
     </div>
   )
 }

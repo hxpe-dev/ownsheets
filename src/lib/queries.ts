@@ -1,7 +1,8 @@
 import { supabase } from './supabase'
 import { getPageCount } from './pdf'
 import { hashCode } from './auth'
-import type { Setlist } from '../types'
+import { evictFromCache } from './pdfCache'
+import type { Setlist, Sheet } from '../types'
 
 // Access codes
 
@@ -26,10 +27,14 @@ export async function getAccessCodes() {
     .order('created_at')
 }
 
-export async function createAccessCode(label: string, code: string): Promise<void> {
+// Returns the id of the new code.
+export async function createAccessCode(label: string, code: string): Promise<string> {
   const code_hash = await hashCode(code)
-  const { error } = await supabase.from('access_codes').insert({ label, code_hash })
+  const { data, error } = await supabase
+    .from('access_codes').insert({ label: label.trim(), code_hash }).select('id').single()
+  if (error?.code === '23505') throw new Error('This code already exists, pick another one.')
   if (error) throw error
+  return data.id as string
 }
 
 export async function deleteAccessCode(id: string): Promise<void> {
@@ -46,8 +51,10 @@ export async function getStorageUsage(): Promise<number> {
   return (data as number) ?? 0
 }
 
-export async function recordGuestDownload(bytes: number) {
-  await supabase.rpc('record_guest_download', { p_bytes: bytes })
+// Counts a download only. Its bytes were already reported by recordGuestEgress
+// when the file was fetched, passing them again would count them twice.
+export async function recordGuestDownload() {
+  await supabase.rpc('record_guest_download', { p_bytes: 0 })
 }
 
 export async function recordGuestEgress(bytes: number) {
@@ -56,8 +63,18 @@ export async function recordGuestEgress(bytes: number) {
 
 // Sheets
 
-export async function getSheets() {
-  return supabase.from('sheets').select('*').order('title')
+// Supabase caps every response (1000 rows by default), so read page by page.
+export async function getSheets(): Promise<Sheet[]> {
+  const sheets: Sheet[] = []
+  for (;;) {
+    const { data, count, error } = await supabase
+      .from('sheets').select('*', { count: 'exact' })
+      .order('title').order('id')
+      .range(sheets.length, sheets.length + 999)
+    if (error) throw error
+    sheets.push(...(data as Sheet[]))
+    if (data.length === 0 || sheets.length >= (count ?? 0)) return sheets
+  }
 }
 
 export async function uploadSheet(
@@ -74,14 +91,15 @@ export async function uploadSheet(
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) throw new Error('Not authenticated')
 
+  // Read the PDF first: a corrupt file should fail before anything is stored.
+  const pageCount = await getPageCount(file)
+
   const id = crypto.randomUUID()
   const path = `${user.id}/${id}.pdf`
 
   const { error: storageError } = await supabase.storage
     .from('sheets').upload(path, file, { contentType: 'application/pdf' })
   if (storageError) throw storageError
-
-  const pageCount = await getPageCount(file)
 
   const { error } = await supabase.from('sheets').insert({
     id, owner_id: user.id,
@@ -92,7 +110,10 @@ export async function uploadSheet(
     difficulty: meta.difficulty,
     tags: meta.tags, file_path: path, page_count: pageCount,
   })
-  if (error) throw error
+  if (error) {
+    await supabase.storage.from('sheets').remove([path]) // don't leave an orphaned file behind
+    throw error
+  }
 }
 
 export async function updateSheet(
@@ -119,9 +140,11 @@ export async function updateSheet(
 }
 
 export async function deleteSheet(id: string, filePath: string) {
-  await supabase.storage.from('sheets').remove([filePath])
+  const { error: storageError } = await supabase.storage.from('sheets').remove([filePath])
+  if (storageError) throw storageError
   const { error } = await supabase.from('sheets').delete().eq('id', id)
   if (error) throw error
+  await evictFromCache(filePath)
 }
 
 // Setlists
@@ -140,7 +163,8 @@ export async function createSetlist(name: string): Promise<Setlist> {
 }
 
 export async function deleteSetlist(id: string) {
-  return supabase.from('setlists').delete().eq('id', id)
+  const { error } = await supabase.from('setlists').delete().eq('id', id)
+  if (error) throw error
 }
 
 export async function getSetlistSheets(setlistId: string) {
@@ -150,14 +174,19 @@ export async function getSetlistSheets(setlistId: string) {
 }
 
 export async function addToSetlist(setlistId: string, sheetId: string) {
-  const { data } = await supabase
+  const { data, error: readError } = await supabase
     .from('setlist_items').select('position')
     .eq('setlist_id', setlistId).order('position', { ascending: false }).limit(1)
-  const position = (data?.[0]?.position ?? -1) + 1
-  return supabase.from('setlist_items').insert({ setlist_id: setlistId, sheet_id: sheetId, position })
+  if (readError) throw readError
+  const position = (data[0]?.position ?? -1) + 1
+  const { error } = await supabase
+    .from('setlist_items').insert({ setlist_id: setlistId, sheet_id: sheetId, position })
+  // 23505: the sheet is already in this setlist, which is what the user wanted
+  if (error && error.code !== '23505') throw error
 }
 
 export async function removeFromSetlist(setlistId: string, sheetId: string) {
-  return supabase.from('setlist_items').delete()
+  const { error } = await supabase.from('setlist_items').delete()
     .eq('setlist_id', setlistId).eq('sheet_id', sheetId)
+  if (error) throw error
 }

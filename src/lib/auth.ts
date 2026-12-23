@@ -1,3 +1,4 @@
+import { isAuthRetryableFetchError } from '@supabase/supabase-js'
 import { supabase } from './supabase'
 
 export const OWNER_EMAIL = import.meta.env.VITE_OWNER_EMAIL as string | undefined
@@ -53,12 +54,24 @@ export async function signInAsGuest(code: string): Promise<void> {
   })
   if (rpcErr || !valid) {
     await supabase.auth.signOut()
-    throw new Error('Invalid access code.')
+    throw rpcErr ?? new Error('Invalid access code.')
   }
+}
+
+// Tells "the server could not be reached" or "slow down" apart from a wrong password.
+export function signInErrorMessage(err: unknown): string {
+  if (isAuthRetryableFetchError(err) || !navigator.onLine) {
+    return 'Could not reach the server. Check your connection and try again.'
+  }
+  if (typeof err === 'object' && err !== null && 'status' in err && err.status === 429) {
+    return 'Too many attempts. Wait a moment and try again.'
+  }
+  return 'Incorrect password or access code.'
 }
 
 // Role helpers
 
 export function isOwnerEmail(email?: string | null): boolean {
-  return !!OWNER_EMAIL && email === OWNER_EMAIL
+  // Supabase stores emails in lowercase, so compare the way is_owner() does.
+  return !!OWNER_EMAIL && email?.toLowerCase() === OWNER_EMAIL.trim().toLowerCase()
 }

@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { updateSheet, deleteSheet } from '../lib/queries'
+import { errorMessage } from '../lib/errors'
 import type { Sheet } from '../types'
 import { TagInput } from './TagInput'
 import { DifficultyPicker } from './DifficultyPicker'
@@ -40,7 +41,7 @@ export default function EditSheetModal({ sheet, open, onClose, onSuccess, existi
       onSuccess()
       onClose()
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Save failed')
+      setError(errorMessage(err, 'Save failed'))
     } finally {
       setSaving(false)
     }
@@ -54,7 +55,7 @@ export default function EditSheetModal({ sheet, open, onClose, onSuccess, existi
       onSuccess()
       onClose()
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Delete failed')
+      setError(errorMessage(err, 'Delete failed'))
       setDeleting(false)
     }
   }

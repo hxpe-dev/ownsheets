@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { getAccessCodes, createAccessCode, deleteAccessCode, getStorageUsage, type AccessCode } from '../lib/queries'
 import { generateCode } from '../lib/auth'
 import { exportBackup, importBackup } from '../lib/backup'
+import { errorMessage } from '../lib/errors'
 
 const STORAGE_LIMIT_BYTES = 1024 * 1024 * 1024 // 1 GB is Supabase free tier
 
@@ -31,7 +32,7 @@ function timeAgo(date: Date): string {
   return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
 }
 
-export default function SettingsRoute() {
+export default function SettingsRoute({ onImported }: { onImported: () => void }) {
   const [codes, setCodes] = useState<AccessCode[]>([])
   const [loading, setLoading] = useState(true)
   const [storageBytes, setStorageBytes] = useState<number | null>(null)
@@ -51,12 +52,14 @@ export default function SettingsRoute() {
   const importInputRef = useRef<HTMLInputElement>(null)
 
   async function load() {
-    const { data } = await getAccessCodes()
-    setCodes((data as AccessCode[]) ?? [])
+    const { data, error } = await getAccessCodes()
+    if (error) setError(errorMessage(error, 'Could not load access codes'))
+    else setCodes(data as AccessCode[])
     setLoading(false)
   }
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- state is only set once the request settles
     load()
     getStorageUsage().then(setStorageBytes)
   }, [])
@@ -71,32 +74,39 @@ export default function SettingsRoute() {
     setCreating(true)
     setError(null)
     try {
-      await createAccessCode(label, code)
-      const { data } = await getAccessCodes()
-      const fresh = (data as AccessCode[]) ?? []
-      setCodes(fresh)
-      const created = fresh.find(c => c.label === label.trim())
-      setRevealed(created ? { id: created.id, code } : null)
+      const id = await createAccessCode(label, code)
+      setRevealed({ id, code: code.trim() })
       setLabel('')
       setCode('')
+      await load()
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to create code')
+      setError(errorMessage(err, 'Failed to create code'))
     } finally {
       setCreating(false)
     }
   }
 
   async function handleDelete(id: string) {
-    await deleteAccessCode(id)
-    setCodes(prev => prev.filter(c => c.id !== id))
-    setConfirmDelete(null)
-    if (revealed?.id === id) setRevealed(null)
+    setError(null)
+    try {
+      await deleteAccessCode(id)
+      setCodes(prev => prev.filter(c => c.id !== id))
+      if (revealed?.id === id) setRevealed(null)
+    } catch (err) {
+      setError(errorMessage(err, 'Failed to revoke code'))
+    } finally {
+      setConfirmDelete(null)
+    }
   }
 
   async function copyCode(text: string) {
-    await navigator.clipboard.writeText(text)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 1500)
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1500)
+    } catch {
+      setError('Could not copy, select the code and copy it by hand.')
+    }
   }
 
   async function handleExport() {
@@ -105,7 +115,7 @@ export default function SettingsRoute() {
     try {
       await exportBackup((done, total) => setExportProgress({ done, total }))
     } catch (err) {
-      setBackupError(err instanceof Error ? err.message : 'Export failed')
+      setBackupError(errorMessage(err, 'Export failed'))
     } finally {
       setExportProgress(null)
     }
@@ -122,9 +132,10 @@ export default function SettingsRoute() {
       setImportSuccess(count)
       getStorageUsage().then(setStorageBytes)
     } catch (err) {
-      setBackupError(err instanceof Error ? err.message : 'Import failed')
+      setBackupError(errorMessage(err, 'Import failed'))
     } finally {
       setImportProgress(null)
+      onImported() // even a failed import may have added some sheets
     }
   }
 

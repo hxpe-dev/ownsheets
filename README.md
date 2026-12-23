@@ -45,7 +45,7 @@ Built with React, TypeScript, Tailwind CSS, PDF.js, and Supabase.
 **Built to be cheap and fast**
 - PDFs and thumbnails are cached locally after the first load, so repeat views cost zero Supabase egress and open instantly (the viewer even shows a "cached" badge)
 - Loading a thumbnail pre-warms the full PDF cache: by the time you tap a sheet, it is usually already on your device
-- Installable as a PWA; the app shell and cached sheets work offline
+- Installable as a PWA; the app shell, your library list, and cached sheets work offline
 
 **Sharing without giving up control**
 - You sign in with a single owner password, no account system to manage
@@ -59,7 +59,7 @@ Built with React, TypeScript, Tailwind CSS, PDF.js, and Supabase.
 
 ## Quick self-hosting
 
-You need [Node.js](https://nodejs.org) 18+, a free [Supabase](https://supabase.com) account, and any static host (I use [Vercel](https://vercel.com)).
+You need [Node.js](https://nodejs.org) 22.13+, a free [Supabase](https://supabase.com) account, and any static host (I use [Vercel](https://vercel.com)).
 
 ```bash
 git clone https://github.com/hxpe-dev/ownsheets.git
@@ -126,7 +126,7 @@ Why not just disable signups? Because Supabase ties anonymous sign-ins to the si
 
 If you ever suspect trouble, rotate your owner password in **Supabase -> Authentication -> Users**, and revoke any access code from the in-app Settings tab.
 
-**Already running an older version?** The write policies and owner check were reworked after the first release. Run the migration block at the bottom of [`supabase/schema.sql`](supabase/schema.sql) once in the SQL Editor (it creates `app_config`, sets your owner email, and rebuilds the policies). A fresh install from the current schema already has everything.
+**Already running an older version?** The write policies and owner check were reworked after the first release. Run the migration block at the bottom of [this earlier `schema.sql`](https://github.com/hxpe-dev/ownsheets/blob/f9f6c17/supabase/schema.sql) once in the SQL Editor, following its comments (it creates `app_config`, sets your owner email, and rebuilds the policies). A fresh install from the current schema already has everything.
 
 ## Contributing
 
@@ -146,7 +146,7 @@ supabase/
 A few ground rules:
 
 - `supabase/schema.sql` is the single source of truth for the database.
-- Run `npm run build` before opening a PR; it type-checks and builds.
+- Run `npm run lint` and `npm run build` before opening a PR; the build also type-checks.
 - Keep it dependency-light. If a feature needs a 50 kB package, it probably needs a rethink first.
 
 Things I want to build next: per-page annotations, pinning sheets for guaranteed offline use, and audio previews. Pick one up if you are feeling brave :)

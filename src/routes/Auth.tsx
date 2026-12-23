@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { signInAsOwner, signInAsGuest } from '../lib/auth'
+import { signInAsOwner, signInAsGuest, signInErrorMessage } from '../lib/auth'
 
 export default function AuthRoute() {
   const [code, setCode] = useState('')
@@ -22,8 +22,8 @@ export default function AuthRoute() {
 
     try {
       await signInAsGuest(code)
-    } catch {
-      setError('Incorrect password or access code.')
+    } catch (err) {
+      setError(signInErrorMessage(err))
       setLoading(false)
     }
   }

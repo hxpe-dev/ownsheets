@@ -25,7 +25,7 @@ export default function SheetCard({ sheet, onClick, onEdit, onAddToSetlist }: Pr
             <div className="w-full h-full bg-zinc-800 animate-pulse" />
           ) : (
             <div className="w-full h-full flex items-center justify-center">
-              <span className="text-6xl font-thin text-zinc-800 select-none transition-all duration-500 group-hover:text-zinc-700 group-hover:scale-110">{sheet.title[0].toUpperCase()}</span>
+              <span className="text-6xl font-thin text-zinc-800 select-none transition-all duration-500 group-hover:text-zinc-700 group-hover:scale-110">{sheet.title.charAt(0).toUpperCase()}</span>
             </div>
           )}
           <div className="absolute inset-0 bg-gradient-to-t from-zinc-950 via-zinc-950/10 to-transparent" />

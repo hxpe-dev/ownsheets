@@ -1,5 +1,6 @@
-import { useState, useRef, useCallback, useEffect } from 'react'
+import { useState, useRef } from 'react'
 import { uploadSheet } from '../lib/queries'
+import { errorMessage } from '../lib/errors'
 import { TagInput } from './TagInput'
 import { DifficultyPicker } from './DifficultyPicker'
 
@@ -31,16 +32,18 @@ export default function UploadModal({ open, onClose, onSuccess, existingTags = [
   }
 
   // Pre-load a file dropped from outside the modal
-  useEffect(() => {
+  const [seenInitialFile, setSeenInitialFile] = useState<File | null | undefined>(null)
+  if (initialFile !== seenInitialFile) {
+    setSeenInitialFile(initialFile)
     if (initialFile) handleFile(initialFile)
-  }, [initialFile])
+  }
 
-  const handleDrop = useCallback((e: React.DragEvent) => {
+  function handleDrop(e: React.DragEvent) {
     e.preventDefault()
     setDragging(false)
     const f = e.dataTransfer.files[0]
     if (f?.type === 'application/pdf') handleFile(f)
-  }, [])
+  }
 
   function reset() {
     setFile(null)
@@ -71,14 +74,14 @@ export default function UploadModal({ open, onClose, onSuccess, existingTags = [
       onSuccess()
       onClose()
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Upload failed')
+      setError(errorMessage(err, 'Upload failed'))
     } finally {
       setUploading(false)
     }
   }
 
   return (
-    <div className={`fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-6 transition-all duration-300 ${open ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}>
+    <div inert={!open} className={`fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-6 transition-all duration-300 ${open ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}>
       <div className="absolute inset-0 bg-black/70 backdrop-blur-md" onClick={close} />
       <div className={`relative w-full sm:max-w-md bg-[#0c0c0c] border border-zinc-800/60 rounded-t-3xl sm:rounded-3xl p-8 transition-all duration-300 max-h-[92svh] overflow-y-auto ${open ? 'translate-y-0 opacity-100' : 'translate-y-6 opacity-0'}`}>
         <h2 className="text-base font-medium text-zinc-100 mb-7 tracking-tight">Add sheet</h2>
@@ -101,6 +104,7 @@ export default function UploadModal({ open, onClose, onSuccess, existingTags = [
             onChange={e => {
               const f = e.target.files?.[0]
               if (f) handleFile(f)
+              e.target.value = '' // so picking the same file again still fires
             }} />
           {file ? (
             <div className="space-y-1">

@@ -1,13 +1,16 @@
-import { useEffect, useRef, useState, useCallback } from 'react'
-import type { PDFDocumentProxy } from 'pdfjs-dist'
-import { pdfjsLib } from '../lib/pdf'
-import { supabase } from '../lib/supabase'
+import { useEffect, useRef, useState } from 'react'
+import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist'
+import { openPDF } from '../lib/pdf'
+import { loadPDF } from '../lib/loadPdf'
+import { saveFile } from '../lib/saveFile'
 import { useUser } from '../lib/UserContext'
-import { recordGuestDownload, recordGuestEgress } from '../lib/queries'
-import { readPDFCache, writePDFCache } from '../lib/pdfCache'
+import { recordGuestDownload } from '../lib/queries'
 import type { Sheet } from '../types'
 
 const ZOOM_STEPS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3]
+
+// iOS Safari shows a blank canvas above this size, which a zoomed page on an iPad exceeds.
+const MAX_CANVAS_PIXELS = 4096 * 4096
 
 const zoomUp = (z: number) => ZOOM_STEPS.find(s => s > z) ?? ZOOM_STEPS[ZOOM_STEPS.length - 1]
 const zoomDown = (z: number) => [...ZOOM_STEPS].reverse().find(s => s < z) ?? ZOOM_STEPS[0]
@@ -21,128 +24,108 @@ export default function PDFViewer({ sheet, onClose }: Props) {
   const { isOwner } = useUser()
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const docRef = useRef<PDFDocumentProxy | null>(null)
-  const renderingRef = useRef(false)
-  const pendingRef = useRef<{ page: number; zoom: number } | null>(null)
   const pdfBytesRef = useRef<ArrayBuffer | null>(null)
   const touchRef = useRef<{ x: number; y: number; multi: boolean } | null>(null)
 
   const [page, setPage] = useState(1)
   const [totalPages, setTotalPages] = useState(0)
-  const [loading, setLoading] = useState(true)
-  const [docReady, setDocReady] = useState(false)
+  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading')
+  const [windowSize, setWindowSize] = useState({ width: window.innerWidth, height: window.innerHeight })
   const [zoom, setZoom] = useState(1)
-  const [downloading, setDownloading] = useState(false)
   const [fromCache, setFromCache] = useState(false)
 
-  // Load document: Cache API first, Supabase Storage on miss
+  // Load the document. The parent keys this component by sheet, so it never changes.
   useEffect(() => {
     let cancelled = false
-    setLoading(true)
-    setDocReady(false)
-    setPage(1)
-    setFromCache(false)
-    pdfBytesRef.current = null
+    let doc: PDFDocumentProxy | null = null
 
     async function load() {
-      // Try persistent cache first
-      let buffer = await readPDFCache(sheet.file_path)
+      try {
+        const { buffer, fromCache } = await loadPDF(sheet.file_path, isOwner)
+        if (cancelled) return
+        pdfBytesRef.current = buffer
+        setFromCache(fromCache)
 
-      if (!buffer) {
-        // Cache miss: fetch from Supabase and cache for next time
-        const { data } = await supabase.storage.from('sheets').createSignedUrl(sheet.file_path, 3600)
-        if (cancelled || !data?.signedUrl) return
-        const res = await fetch(data.signedUrl)
-        buffer = await res.arrayBuffer()
-        writePDFCache(sheet.file_path, buffer)
-        if (!isOwner) recordGuestEgress(buffer.byteLength)
-      } else {
-        setFromCache(true)
+        doc = await openPDF(buffer)
+        if (cancelled) {
+          doc.loadingTask.destroy()
+          return
+        }
+        docRef.current = doc
+        setTotalPages(doc.numPages)
+        setStatus('ready')
+      } catch (err) {
+        console.error('Could not open the PDF', err)
+        if (!cancelled) setStatus('error')
       }
-
-      if (cancelled) return
-      pdfBytesRef.current = buffer
-
-      // Pass a copy so PDF.js can transfer the buffer to its worker without neutering our stored copy
-      const doc = await pdfjsLib.getDocument({ data: new Uint8Array(buffer.slice(0)) }).promise
-      if (cancelled) {
-        doc.destroy()
-        return
-      }
-      docRef.current = doc
-      setTotalPages(doc.numPages)
-      setDocReady(true)
-      setLoading(false)
     }
 
     load()
 
     return () => {
       cancelled = true
-      docRef.current?.destroy()
       docRef.current = null
+      doc?.loadingTask.destroy()
     }
   }, [sheet.file_path, isOwner])
 
-  // Render at correct resolution
-  const renderPage = useCallback(async (pageNum: number, zoomLevel: number) => {
-    const doc = docRef.current
-    const canvas = canvasRef.current
-    if (!doc || !canvas) return
-
-    if (renderingRef.current) {
-      pendingRef.current = { page: pageNum, zoom: zoomLevel }
-      return
-    }
-
-    renderingRef.current = true
-    try {
-      const pdfPage = await doc.getPage(pageNum)
-      const baseViewport = pdfPage.getViewport({ scale: 1 })
-      const dpr = window.devicePixelRatio || 1
-
-      // Fit to the full viewport width; height minus the top bar (56px) and bottom bar (56px mobile, 48px desktop)
-      const mobile = window.innerWidth < 640
-      const fitScale = Math.min(
-        window.innerWidth / baseViewport.width,
-        (window.innerHeight - (mobile ? 112 : 104)) / baseViewport.height,
-      )
-
-      // Render at full device resolution times the zoom level
-      const renderScale = fitScale * zoomLevel * dpr
-      const viewport = pdfPage.getViewport({ scale: renderScale })
-
-      // Physical pixels (sharp on retina)
-      canvas.width = viewport.width
-      canvas.height = viewport.height
-
-      // CSS pixels (how large it appears)
-      canvas.style.width = `${fitScale * zoomLevel * baseViewport.width}px`
-      canvas.style.height = `${fitScale * zoomLevel * baseViewport.height}px`
-
-      const ctx = canvas.getContext('2d')!
-      ctx.clearRect(0, 0, canvas.width, canvas.height)
-      await pdfPage.render({ canvas, canvasContext: ctx, viewport }).promise
-    } catch {
-      // render cancelled: ignore
-    } finally {
-      renderingRef.current = false
-      if (pendingRef.current) {
-        const next = pendingRef.current
-        pendingRef.current = null
-        renderPage(next.page, next.zoom)
-      }
-    }
-  }, [])
-
   useEffect(() => {
-    if (docReady) renderPage(page, zoom)
-  }, [docReady, page, zoom, renderPage])
-
-  useEffect(() => {
-    const onResize = () => { if (docReady) renderPage(page, zoom) }
+    const onResize = () => setWindowSize({ width: window.innerWidth, height: window.innerHeight })
     window.addEventListener('resize', onResize)
     return () => window.removeEventListener('resize', onResize)
-  }, [docReady, page, zoom, renderPage])
+  }, [])
+
+  // Render at correct resolution
+  useEffect(() => {
+    if (status !== 'ready') return
+    let cancelled = false
+    let task: RenderTask | null = null
+
+    async function render() {
+      const doc = docRef.current
+      if (!doc) return
+      const pdfPage = await doc.getPage(page)
+      const canvas = canvasRef.current
+      if (cancelled || !canvas) return
+
+      const baseViewport = pdfPage.getViewport({ scale: 1 })
+
+      // Fit to the full viewport width; height minus the top bar (56px) and bottom bar (56px mobile, 48px desktop)
+      const mobile = windowSize.width < 640
+      const fitScale = Math.min(
+        windowSize.width / baseViewport.width,
+        (windowSize.height - (mobile ? 112 : 104)) / baseViewport.height,
+      )
+      const cssWidth = fitScale * zoom * baseViewport.width
+      const cssHeight = fitScale * zoom * baseViewport.height
+
+      // Physical pixels (sharp on retina), within what the browser can allocate
+      const pixelRatio = Math.min(
+        window.devicePixelRatio || 1,
+        Math.sqrt(MAX_CANVAS_PIXELS / (cssWidth * cssHeight)),
+      )
+      const viewport = pdfPage.getViewport({ scale: fitScale * zoom * pixelRatio })
+      canvas.width = Math.floor(viewport.width)
+      canvas.height = Math.floor(viewport.height)
+
+      // CSS pixels (how large it appears)
+      canvas.style.width = `${cssWidth}px`
+      canvas.style.height = `${cssHeight}px`
+
+      task = pdfPage.render({ canvas, viewport })
+      await task.promise
+    }
+
+    render().catch(err => {
+      if (!cancelled) console.error(`Could not render page ${page}`, err)
+    })
+
+    // Turning pages quickly drops the unfinished render instead of queueing behind it
+    return () => {
+      cancelled = true
+      task?.cancel()
+    }
+  }, [status, page, zoom, windowSize])
 
   // Keyboard navigation + zoom
   useEffect(() => {
@@ -151,7 +134,7 @@ export default function PDFViewer({ sheet, onClose }: Props) {
         setPage(p => Math.max(1, p - 1))
       } else if (e.key === 'ArrowRight' || e.key === 'ArrowDown' || e.key === ' ') {
         e.preventDefault()
-        setPage(p => Math.min(totalPages, p + 1))
+        setPage(p => Math.min(Math.max(1, totalPages), p + 1)) // totalPages is 0 while loading
       } else if (e.key === 'Escape') {
         onClose()
       } else if ((e.key === '+' || e.key === '=') && !e.ctrlKey && !e.metaKey) {
@@ -206,28 +189,11 @@ export default function PDFViewer({ sheet, onClose }: Props) {
   const canZoomIn = zoom < ZOOM_STEPS[ZOOM_STEPS.length - 1]
   const canZoomOut = zoom > ZOOM_STEPS[0]
 
-  async function handleDownload() {
-    setDownloading(true)
-    try {
-      // Use in-memory bytes if available, fall back to cache, then re-fetch
-      let buffer = pdfBytesRef.current ?? await readPDFCache(sheet.file_path)
-      if (!buffer) {
-        const { data } = await supabase.storage.from('sheets').createSignedUrl(sheet.file_path, 60)
-        if (!data?.signedUrl) return
-        const res = await fetch(data.signedUrl)
-        buffer = await res.arrayBuffer()
-      }
-      const blob = new Blob([buffer], { type: 'application/pdf' })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = `${sheet.title}.pdf`
-      a.click()
-      URL.revokeObjectURL(url)
-      if (!isOwner) recordGuestDownload(buffer.byteLength)
-    } finally {
-      setDownloading(false)
-    }
+  function handleDownload() {
+    const buffer = pdfBytesRef.current
+    if (!buffer) return
+    saveFile(new Blob([buffer], { type: 'application/pdf' }), `${sheet.title}.pdf`)
+    if (!isOwner) recordGuestDownload()
   }
 
   return (
@@ -251,17 +217,13 @@ export default function PDFViewer({ sheet, onClose }: Props) {
           )}
           <button
             onClick={handleDownload}
-            disabled={loading || downloading}
+            disabled={status !== 'ready'}
             title="Download PDF"
             className="text-zinc-600 hover:text-zinc-200 disabled:opacity-30 transition-colors cursor-pointer"
           >
-            {downloading ? (
-              <div className="w-4 h-4 border border-zinc-600 border-t-zinc-300 rounded-full animate-spin" />
-            ) : (
-              <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.8}>
-                <path strokeLinecap="round" strokeLinejoin="round" d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M12 4v12m-4-4l4 4 4-4" />
-              </svg>
-            )}
+            <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.8}>
+              <path strokeLinecap="round" strokeLinejoin="round" d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M12 4v12m-4-4l4 4 4-4" />
+            </svg>
           </button>
           <button onClick={onClose} className="text-zinc-600 hover:text-zinc-200 transition-colors cursor-pointer">
             <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.8}>
@@ -273,8 +235,11 @@ export default function PDFViewer({ sheet, onClose }: Props) {
 
       {/* Canvas / scroll area */}
       <div className="flex-1 overflow-auto" onTouchStart={onTouchStart} onTouchEnd={onTouchEnd}>
-        <div className="min-h-full flex items-center justify-center">
-          {loading ? (
+        {/* w-max grows with a zoomed page: centering it in a narrower box would cut off its left side */}
+        <div className="min-h-full min-w-full w-max flex items-center justify-center">
+          {status === 'error' ? (
+            <p className="text-zinc-500 text-sm">Could not open this PDF. Check your connection and try again.</p>
+          ) : status === 'loading' ? (
             <div
               className="animate-pulse bg-zinc-900 rounded-lg flex flex-col p-8 gap-5 shadow-2xl shadow-black/60 shrink-0"
               style={{
@@ -309,7 +274,7 @@ export default function PDFViewer({ sheet, onClose }: Props) {
       </div>
 
       {/* Bottom bar */}
-      {!loading && (
+      {status === 'ready' && (
         <div className="shrink-0 flex items-center justify-between px-4 sm:px-6 h-14 sm:h-12 border-t border-zinc-900/80">
           {/* Page navigation */}
           <div className="flex items-center gap-4">
